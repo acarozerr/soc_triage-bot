@@ -135,6 +135,28 @@ def is_valid_ip(ip_str):
         return False
 
 
+class TriageCancelled(Exception):
+    """Kullanıcı taramayı iptal etti."""
+
+
+def _sleep(seconds, cancel=None, on_tick=None):
+    """İptal edilebilir bekleme; on_tick(kalan_sn) arayüze geri sayım bildirir."""
+    if cancel is None and on_tick is None:
+        time.sleep(seconds)
+        return
+    remaining = seconds
+    while remaining > 0:
+        if cancel is not None and cancel.is_set():
+            raise TriageCancelled()
+        if on_tick:
+            on_tick(remaining)
+        step = min(0.25, remaining)
+        time.sleep(step)
+        remaining -= step
+    if cancel is not None and cancel.is_set():
+        raise TriageCancelled()
+
+
 # ---------------- API SORGULARI ----------------
 def _retry_after(response):
     try:
@@ -180,7 +202,7 @@ def check_virustotal(ip_address, api_key):
 CHECKERS = {ABUSEIPDB: check_abuseipdb, VIRUSTOTAL: check_virustotal}
 
 
-def _query_service(service, ip, key, quota, exhausted):
+def _query_service(service, ip, key, quota, exhausted, cancel=None, on_wait=None):
     """Kota ve 429 kontrolüyle tek bir servisi sorgular; veri ya da None döndürür."""
     if service in exhausted:
         return None
@@ -196,7 +218,7 @@ def _query_service(service, ip, key, quota, exhausted):
             return data
         if attempt == 0:
             print(f" [!] {SERVICE_LABELS[service]} istek sınırı (429), {wait} sn beklenip tekrar denenecek...")
-            time.sleep(wait)
+            _sleep(wait, cancel, on_wait)
 
     # Bekledikten sonra da 429: büyük ihtimalle günlük kota sunucu tarafında doldu
     exhausted[service] = "servis istek sınırı (429)"
@@ -211,11 +233,14 @@ def _cache_covers(record, services):
 
 
 def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
-               delay_seconds=None, quota=None, summary=None):
+               delay_seconds=None, quota=None, summary=None, progress=None, cancel=None):
     """
     IP listesini triyajlar, raporu output_csv'ye yazar ve sonuç listesini döndürür.
     delay_seconds: iki canlı sorgu arasındaki en kısa süre (None = ayarlardan)
-    summary: verilirse doldurulur -> {"exhausted": {servis: neden}, "api_queries": n, "cache_hits": n}
+    summary: verilirse doldurulur -> {"exhausted": {servis: neden}, "api_queries": n,
+             "cache_hits": n, "cancelled": bool}
+    progress: progress(done, total, ip, phase, wait_seconds); phase "query" | "wait" | "done"
+    cancel: threading.Event; set edilince tarama durur, o ana kadarki sonuçlar yazılır.
     """
     if abuse_key is None or vt_key is None:
         cfg_abuse, cfg_vt = get_api_keys()
@@ -237,8 +262,22 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
     exhausted = {}
     api_queries = cache_hits = 0
     last_vt_call = None
+    cancelled = False
+    total = len(unique_ips)
+
+    def report(done, ip, phase, wait=0):
+        if progress:
+            progress(done, total, ip, phase, wait)
 
     for idx, ip in enumerate(unique_ips, 1):
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
+        report(idx - 1, ip, "query")
+        on_wait = None
+        if progress:
+            on_wait = lambda remaining, _i=idx, _ip=ip: report(_i - 1, _ip, "wait", remaining)  # noqa: E731
+
         if not is_valid_ip(ip):
             print(f"[{idx}/{len(unique_ips)}] {ip} -> Geçersiz veya Özel IP (Private/RFC1918). Atlanıyor.")
             continue
@@ -261,14 +300,20 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
         if active:
             # Dakika sınırı yalnızca VirusTotal'da var (ücretsiz: 4/dk); AbuseIPDB beklemez.
             # Aralık, önceki VT sorgusunun başlangıcından ölçülür.
-            if VIRUSTOTAL in active:
-                if last_vt_call is not None and delay > 0:
-                    wait = delay - (time.monotonic() - last_vt_call)
-                    if wait > 0:
-                        time.sleep(wait)
-                last_vt_call = time.monotonic()
-            print(f"[{idx}/{len(unique_ips)}] {ip} -> [API SORGUSU] Canlı veri çekiliyor...")
-            answers = {s: _query_service(s, ip, keys[s], quota, exhausted) for s in active}
+            try:
+                if VIRUSTOTAL in active:
+                    if last_vt_call is not None and delay > 0:
+                        wait = delay - (time.monotonic() - last_vt_call)
+                        if wait > 0:
+                            _sleep(wait, cancel, on_wait)
+                    last_vt_call = time.monotonic()
+                print(f"[{idx}/{len(unique_ips)}] {ip} -> [API SORGUSU] Canlı veri çekiliyor...")
+                report(idx - 1, ip, "query")
+                answers = {s: _query_service(s, ip, keys[s], quota, exhausted, cancel, on_wait)
+                           for s in active}
+            except TriageCancelled:
+                cancelled = True
+                break
             api_queries += 1
         else:
             print(f"[{idx}/{len(unique_ips)}] {ip} -> Kullanılabilir servis yok (kota/anahtar), sorgulanmadı.")
@@ -320,6 +365,10 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
 
         print(f"    └─ Karar: {decision} | Abuse: %{abuse_score} | VT: {vt_malicious} motor")
 
+    report(total if not cancelled else idx - 1, "", "done")
+    if cancelled:
+        print("[!] Tarama kullanıcı tarafından iptal edildi; o ana kadarki sonuçlar kaydediliyor.")
+
     Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
     with open(output_csv, mode="w", newline="", encoding="utf-8") as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=FIELDNAMES, extrasaction="ignore")
@@ -327,7 +376,8 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
         writer.writerows(results)
 
     if summary is not None:
-        summary.update({"exhausted": dict(exhausted), "api_queries": api_queries, "cache_hits": cache_hits})
+        summary.update({"exhausted": dict(exhausted), "api_queries": api_queries,
+                        "cache_hits": cache_hits, "cancelled": cancelled})
     for service, reason in exhausted.items():
         print(f"[!] {SERVICE_LABELS[service]}: {reason}")
 
