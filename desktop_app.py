@@ -198,7 +198,7 @@ class SOARTriageApp(ctk.CTk):
         settings_tabs.pack(fill="both", expand=True, pady=(0, 15))
 
         tab_spl = settings_tabs.add("  Splunk SIEM  ")
-        tab_waz = settings_tabs.add("  Wazuh REST API  ")
+        tab_waz = settings_tabs.add("  Wazuh Indexer  ")
         tab_api = settings_tabs.add("  Tehdit İstihbaratı (API)  ")
 
         # 1. Splunk Sekmesi
@@ -214,12 +214,13 @@ class SOARTriageApp(ctk.CTk):
         btn_test_spl.pack(pady=20)
 
         # 2. Wazuh Sekmesi
-        ctk.CTkLabel(tab_waz, text="Wazuh Manager API Erişimi", font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=15, pady=(15, 10))
-        self.entry_wazuh_host = self.create_form_entry(tab_waz, "Wazuh Host / IP:", cfg.get("WAZUH_HOST", ""))
-        self.entry_wazuh_port = self.create_form_entry(tab_waz, "API Port:", cfg.get("WAZUH_PORT", "55000"))
-        self.entry_wazuh_user = self.create_form_entry(tab_waz, "Kullanıcı Adı:", cfg.get("WAZUH_USERNAME", "wazuh-wui"))
+        ctk.CTkLabel(tab_waz, text="Wazuh Indexer Erişimi (alarmlar burada tutulur)", font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=15, pady=(15, 10))
+        self.entry_wazuh_host = self.create_form_entry(tab_waz, "Indexer Host / IP:", cfg.get("WAZUH_HOST", ""))
+        self.entry_wazuh_port = self.create_form_entry(tab_waz, "Indexer Port:", cfg.get("WAZUH_PORT", "9200"))
+        self.entry_wazuh_user = self.create_form_entry(tab_waz, "Kullanıcı Adı:", cfg.get("WAZUH_USERNAME", "admin"))
         self.entry_wazuh_pass = self.create_form_entry(tab_waz, "Şifre:", cfg.get("WAZUH_PASSWORD", ""), show="*")
         self.entry_wazuh_level = self.create_form_entry(tab_waz, "Min Kural Seviyesi:", cfg.get("WAZUH_MIN_LEVEL", "3"))
+        self.entry_wazuh_hours = self.create_form_entry(tab_waz, "Son Kaç Saat:", cfg.get("WAZUH_LOOKBACK_HOURS", "24"))
         self.var_wazuh_ssl = ctk.BooleanVar(value=bool(cfg.get("WAZUH_VERIFY_SSL", True)))
         ctk.CTkCheckBox(tab_waz, text="SSL sertifikasını doğrula (self-signed sertifikada kapatın)", variable=self.var_wazuh_ssl).pack(anchor="w", padx=15, pady=(8, 0))
         btn_test_wazuh = ctk.CTkButton(tab_waz, text="🦅 Wazuh Bağlantısını Test Et", command=self.test_wazuh, width=200, fg_color="#2b7a78")
@@ -296,6 +297,7 @@ class SOARTriageApp(ctk.CTk):
             "WAZUH_USERNAME": self.entry_wazuh_user.get().strip(),
             "WAZUH_PASSWORD": self.entry_wazuh_pass.get().strip(),
             "WAZUH_MIN_LEVEL": self.entry_wazuh_level.get().strip(),
+            "WAZUH_LOOKBACK_HOURS": self.entry_wazuh_hours.get().strip(),
             "WAZUH_VERIFY_SSL": bool(self.var_wazuh_ssl.get()),
             "ABUSEIPDB_API_KEY": self.entry_abuse.get().strip(),
             "VIRUSTOTAL_API_KEY": self.entry_vt.get().strip()
@@ -428,10 +430,11 @@ class SOARTriageApp(ctk.CTk):
         cfg = load_config()
         self.start_triage("Wazuh", lambda: get_ips_from_wazuh(
             host=cfg.get("WAZUH_HOST"),
-            port=cfg.get("WAZUH_PORT", "55000"),
+            port=cfg.get("WAZUH_PORT", "9200"),
             username=cfg.get("WAZUH_USERNAME"),
             password=cfg.get("WAZUH_PASSWORD"),
             min_level=cfg.get("WAZUH_MIN_LEVEL", "3"),
+            lookback_hours=cfg.get("WAZUH_LOOKBACK_HOURS", "24"),
             verify_ssl=cfg.get("WAZUH_VERIFY_SSL", True)
         ))
 

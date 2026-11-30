@@ -37,12 +37,13 @@ DEFAULT_CONFIG = {
     "SPLUNK_PASSWORD": "",
     "SPLUNK_INDEX": "",
     "SPLUNK_VERIFY_SSL": True,
-    # Wazuh
+    # Wazuh Indexer (OpenSearch) - alarmlar burada tutulur
     "WAZUH_HOST": "",
-    "WAZUH_PORT": "55000",
-    "WAZUH_USERNAME": "wazuh-wui",
+    "WAZUH_PORT": "9200",
+    "WAZUH_USERNAME": "admin",
     "WAZUH_PASSWORD": "",
     "WAZUH_MIN_LEVEL": "3",
+    "WAZUH_LOOKBACK_HOURS": "24",
     "WAZUH_VERIFY_SSL": True,
     # Threat Intel
     "ABUSEIPDB_API_KEY": "",
@@ -105,6 +106,13 @@ def load_config():
 
     cfg = DEFAULT_CONFIG.copy()
     cfg.update(data)
+
+    # Eski sürümler Wazuh Manager API'yi (55000 / wazuh-wui) kullanıyordu;
+    # alarmlar Indexer'da olduğu için varsayılan Indexer değerlerine geç.
+    if str(cfg.get("WAZUH_PORT")) == "55000":
+        cfg["WAZUH_PORT"] = DEFAULT_CONFIG["WAZUH_PORT"]
+    if cfg.get("WAZUH_USERNAME") == "wazuh-wui":
+        cfg["WAZUH_USERNAME"] = DEFAULT_CONFIG["WAZUH_USERNAME"]
 
     if keyring_available():
         # Eski sürümlerden kalan düz metin sırları kasaya taşı ve dosyadan sil

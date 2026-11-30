@@ -36,15 +36,16 @@ def test_splunk_connection(host=None, port=None, username=None, password=None, v
         return False, str(e)
 
 def get_ips_from_splunk(index_name="main", time_range="0", host=None, port=None, username=None, password=None, verify_ssl=True):
-    """Splunk REST API üzerinden belirtilen index'teki benzersiz IP'leri çeker."""
+    """Splunk REST API üzerinden belirtilen index'teki benzersiz IP'leri çeker.
+    Hata durumunda RuntimeError fırlatır (boş liste "IP yok" anlamına gelir)."""
     try:
         validate_index_name(index_name)
         if not re.fullmatch(r"[0-9a-zA-Z@+\-]+", str(time_range)):
             raise ValueError(f"Geçersiz zaman aralığı: {time_range!r}")
         service = get_splunk_service(host, port, username, password, verify_ssl)
     except Exception as e:
-        print(f"[-] Splunk bağlantı hatası: {e}")
-        return []
+        # Boş liste "IP yok" anlamına gelir; hatayı arayüze ilet
+        raise RuntimeError(f"Splunk bağlantı hatası: {e}") from e
 
     search_query = rf'''
     search index={index_name} earliest={time_range}
@@ -56,7 +57,8 @@ def get_ips_from_splunk(index_name="main", time_range="0", host=None, port=None,
 
     try:
         job = service.jobs.create(search_query, exec_mode="blocking")
-        result_stream = job.results(output_mode="json")
+        # count=0: tüm sonuçlar (varsayılan 100 satırda keser)
+        result_stream = job.results(output_mode="json", count=0)
         raw_content = result_stream.read().decode("utf-8")
         
         ip_list = []
@@ -72,8 +74,7 @@ def get_ips_from_splunk(index_name="main", time_range="0", host=None, port=None,
 
         return list(set([ip.strip() for ip in ip_list if ip.strip()]))
     except Exception as e:
-        print(f"[-] Splunk sorgu hatası: {e}")
-        return []
+        raise RuntimeError(f"Splunk sorgu hatası: {e}") from e
 
 def save_ips_to_file(ips, filename="ips.txt"):
     """IP listesini dosyaya kaydeder."""
