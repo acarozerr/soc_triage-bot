@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from pathlib import Path
 import splunklib.client as client
@@ -6,7 +7,15 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 
-def get_splunk_service(host=None, port=None, username=None, password=None):
+# Splunk index adları: harf, rakam, alt çizgi, tire (SPL enjeksiyonunu önler)
+INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$")
+
+def validate_index_name(index_name):
+    if not index_name or not INDEX_NAME_RE.match(index_name):
+        raise ValueError(f"Geçersiz Splunk index adı: {index_name!r}")
+    return index_name
+
+def get_splunk_service(host=None, port=None, username=None, password=None, verify_ssl=True):
     """Splunk REST API bağlantı objesini üretir."""
     load_dotenv(BASE_DIR / ".env", override=True)
     
@@ -15,21 +24,24 @@ def get_splunk_service(host=None, port=None, username=None, password=None):
     u = username or os.getenv("SPLUNK_USERNAME", "admin")
     pwd = password or os.getenv("SPLUNK_PASSWORD", "")
     
-    return client.connect(host=h, port=p, username=u, password=pwd, autologin=True)
+    return client.connect(host=h, port=p, username=u, password=pwd, autologin=True, verify=bool(verify_ssl))
 
-def test_splunk_connection(host=None, port=None, username=None, password=None):
+def test_splunk_connection(host=None, port=None, username=None, password=None, verify_ssl=True):
     """Masaüstü arayüzünden veya ayarlardan girilen bağlantıyı canlı test eder."""
     try:
-        service = get_splunk_service(host, port, username, password)
+        service = get_splunk_service(host, port, username, password, verify_ssl)
         version = service.splunk_version
         return True, f"Bağlantı Başarılı! (Splunk v{version})"
     except Exception as e:
         return False, str(e)
 
-def get_ips_from_splunk(index_name="ozer_mac_logs", time_range="0", host=None, port=None, username=None, password=None):
+def get_ips_from_splunk(index_name="main", time_range="0", host=None, port=None, username=None, password=None, verify_ssl=True):
     """Splunk REST API üzerinden belirtilen index'teki benzersiz IP'leri çeker."""
     try:
-        service = get_splunk_service(host, port, username, password)
+        validate_index_name(index_name)
+        if not re.fullmatch(r"[0-9a-zA-Z@+\-]+", str(time_range)):
+            raise ValueError(f"Geçersiz zaman aralığı: {time_range!r}")
+        service = get_splunk_service(host, port, username, password, verify_ssl)
     except Exception as e:
         print(f"[-] Splunk bağlantı hatası: {e}")
         return []

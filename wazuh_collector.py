@@ -1,45 +1,41 @@
-import os
-import json
-import base64
+import warnings
 from pathlib import Path
 import requests
-from dotenv import load_dotenv
-
-# SSL sertifika uyarılarını kapatmak için (Wazuh genelde self-signed cert kullanır)
 import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 BASE_DIR = Path(__file__).resolve().parent
 
-def get_wazuh_token(host, port, username, password):
+
+def _request(method, url, verify_ssl, **kwargs):
+    """TLS doğrulaması kapalıysa uyarıyı yalnızca bu istek için susturur."""
+    if verify_ssl:
+        return requests.request(method, url, verify=True, **kwargs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+        return requests.request(method, url, verify=False, **kwargs)
+
+
+def get_wazuh_token(host, port, username, password, verify_ssl=True):
     """Wazuh REST API üzerinden JWT oturum token'ı alır."""
     url = f"https://{host}:{port}/security/user/authenticate"
-    auth_str = f"{username}:{password}"
-    b64_auth = base64.b64encode(auth_str.encode()).decode()
-    
-    headers = {
-        "Authorization": f"Basic {b64_auth}",
-        "Content-Type": "application/json"
-    }
-
-    response = requests.post(url, headers=headers, verify=False, timeout=10)
+    response = _request("POST", url, verify_ssl, auth=(username, password), timeout=10)
     if response.status_code == 200:
         data = response.json()
         return data.get("data", {}).get("token")
     else:
         raise Exception(f"Kimlik doğrulama başarısız ({response.status_code}): {response.text}")
 
-def test_wazuh_connection(host, port, username, password):
+def test_wazuh_connection(host, port, username, password, verify_ssl=True):
     """Wazuh API bağlantısını ve kimlik bilgilerini canlı test eder."""
     try:
-        token = get_wazuh_token(host, port, username, password)
+        token = get_wazuh_token(host, port, username, password, verify_ssl)
         if not token:
             return False, "Token alınamadı."
         
         # Sürüm ve yönetici bilgisini sorgula
         headers = {"Authorization": f"Bearer {token}"}
         url = f"https://{host}:{port}/manager/info"
-        res = requests.get(url, headers=headers, verify=False, timeout=10)
+        res = _request("GET", url, verify_ssl, headers=headers, timeout=10)
         
         if res.status_code == 200:
             info = res.json().get("data", {}).get("affected_items", [{}])[0]
@@ -49,13 +45,13 @@ def test_wazuh_connection(host, port, username, password):
     except Exception as e:
         return False, str(e)
 
-def get_ips_from_wazuh(host, port, username, password, min_level=3, limit=100):
+def get_ips_from_wazuh(host, port, username, password, min_level=3, limit=100, verify_ssl=True):
     """
     Wazuh Manager üzerindeki alarmlardan (alerts) kaynak/hedef IP adreslerini çeker.
     min_level: Taranacak minimum kural seviyesi (Örn: 3 ve üzeri alarmlar)
     """
     try:
-        token = get_wazuh_token(host, port, username, password)
+        token = get_wazuh_token(host, port, username, password, verify_ssl)
     except Exception as e:
         print(f"[-] Wazuh bağlantı hatası: {e}")
         return []
@@ -68,7 +64,7 @@ def get_ips_from_wazuh(host, port, username, password, min_level=3, limit=100):
     }
 
     try:
-        res = requests.get(url, headers=headers, params=params, verify=False, timeout=15)
+        res = _request("GET", url, verify_ssl, headers=headers, params=params, timeout=15)
         if res.status_code != 200:
             print(f"[-] Wazuh alarmları alınamadı ({res.status_code}): {res.text}")
             return []

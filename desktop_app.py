@@ -1,19 +1,19 @@
 import os
+import platform
 import threading
 from pathlib import Path
 import customtkinter as ctk
 from tkinter import ttk, messagebox, filedialog
 import pandas as pd
 
-from config_manager import load_config, save_config, is_configured
-from splunk_collector import get_ips_from_splunk, save_ips_to_file, test_splunk_connection
+from config_manager import load_config, save_config, is_configured, keyring_available, REPORT_FILE
+from splunk_collector import get_ips_from_splunk, test_splunk_connection
 from wazuh_collector import get_ips_from_wazuh, test_wazuh_connection
 import main as triage_core
 from reporter import export_as_csv, export_as_ioc_json, export_as_summary_text
 from notifier import notify_critical_threats
 
 BASE_DIR = Path(__file__).resolve().parent
-REPORT_FILE = BASE_DIR / "triage_report.csv"
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -21,6 +21,9 @@ ctk.set_default_color_theme("blue")
 class SOARTriageApp(ctk.CTk):
     def __init__(self):
         super().__init__()
+
+        # Aynı anda yalnızca bir triyaj çalışır (cache ve rapor dosyası ortak)
+        self.triage_lock = threading.Lock()
 
         self.title("SOC Triage & Automation Platform")
         self.geometry("1150x720")
@@ -160,12 +163,14 @@ class SOARTriageApp(ctk.CTk):
         self.tree.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns", padx=(2, 0))
 
-        # macOS Trackpad Kaydırma Desteği
-        def _on_tree_scroll(event):
-            if event.delta:
-                self.tree.yview_scroll(int(-1 * event.delta), "units")
+        # macOS Trackpad Kaydırma Desteği (Windows/Linux'ta Treeview'in kendi kaydırması kullanılır;
+        # Windows'ta delta ±120 geldiği için bu bağlama orada aşırı kaydırma yapıyordu)
+        if platform.system() == "Darwin":
+            def _on_tree_scroll(event):
+                if event.delta:
+                    self.tree.yview_scroll(int(-1 * event.delta), "units")
 
-        self.tree.bind("<MouseWheel>", _on_tree_scroll)
+            self.tree.bind("<MouseWheel>", _on_tree_scroll)
 
     def create_kpi_card(self, parent, col, title, value, color):
         frame = ctk.CTkFrame(parent, fg_color="#1e1e24")
@@ -203,6 +208,8 @@ class SOARTriageApp(ctk.CTk):
         self.entry_splunk_user = self.create_form_entry(tab_spl, "Kullanıcı Adı:", cfg.get("SPLUNK_USERNAME", "admin"))
         self.entry_splunk_pass = self.create_form_entry(tab_spl, "Şifre:", cfg.get("SPLUNK_PASSWORD", ""), show="*")
         self.entry_splunk_index = self.create_form_entry(tab_spl, "Varsayılan Index:", cfg.get("SPLUNK_INDEX", ""))
+        self.var_splunk_ssl = ctk.BooleanVar(value=bool(cfg.get("SPLUNK_VERIFY_SSL", True)))
+        ctk.CTkCheckBox(tab_spl, text="SSL sertifikasını doğrula (self-signed sertifikada kapatın)", variable=self.var_splunk_ssl).pack(anchor="w", padx=15, pady=(8, 0))
         btn_test_spl = ctk.CTkButton(tab_spl, text="🔌 Splunk Bağlantısını Test Et", command=self.test_splunk, width=200, fg_color="#1f538d")
         btn_test_spl.pack(pady=20)
 
@@ -213,6 +220,8 @@ class SOARTriageApp(ctk.CTk):
         self.entry_wazuh_user = self.create_form_entry(tab_waz, "Kullanıcı Adı:", cfg.get("WAZUH_USERNAME", "wazuh-wui"))
         self.entry_wazuh_pass = self.create_form_entry(tab_waz, "Şifre:", cfg.get("WAZUH_PASSWORD", ""), show="*")
         self.entry_wazuh_level = self.create_form_entry(tab_waz, "Min Kural Seviyesi:", cfg.get("WAZUH_MIN_LEVEL", "3"))
+        self.var_wazuh_ssl = ctk.BooleanVar(value=bool(cfg.get("WAZUH_VERIFY_SSL", True)))
+        ctk.CTkCheckBox(tab_waz, text="SSL sertifikasını doğrula (self-signed sertifikada kapatın)", variable=self.var_wazuh_ssl).pack(anchor="w", padx=15, pady=(8, 0))
         btn_test_wazuh = ctk.CTkButton(tab_waz, text="🦅 Wazuh Bağlantısını Test Et", command=self.test_wazuh, width=200, fg_color="#2b7a78")
         btn_test_wazuh.pack(pady=20)
 
@@ -222,6 +231,12 @@ class SOARTriageApp(ctk.CTk):
         self.entry_vt = self.create_form_entry(tab_api, "VirusTotal API Key:", cfg.get("VIRUSTOTAL_API_KEY", ""), show="*")
         info_api = ctk.CTkLabel(tab_api, text="💡 Bu anahtarlar IP ve hash istihbaratı sorgularında skorlama amacıyla kullanılır.", text_color="gray")
         info_api.pack(anchor="w", padx=15, pady=10)
+
+        if keyring_available():
+            secret_note = "🔒 Şifreler ve API anahtarları işletim sisteminin anahtar kasasında saklanır."
+        else:
+            secret_note = "⚠️ Anahtar kasası bulunamadı: şifreler ~/.soar_triage/config.json içinde düz metin saklanır."
+        ctk.CTkLabel(container, text=secret_note, text_color="gray").pack(anchor="w", pady=(0, 6))
 
         # Sabit Kaydet Butonu
         btn_save = ctk.CTkButton(
@@ -251,7 +266,7 @@ class SOARTriageApp(ctk.CTk):
         p = self.entry_splunk_port.get().strip()
         u = self.entry_splunk_user.get().strip()
         pwd = self.entry_splunk_pass.get().strip()
-        success, msg = test_splunk_connection(h, p, u, pwd)
+        success, msg = test_splunk_connection(h, p, u, pwd, self.var_splunk_ssl.get())
         if success:
             messagebox.showinfo("Başarılı", f"Splunk bağlantısı kuruldu!\n{msg}")
         else:
@@ -262,7 +277,7 @@ class SOARTriageApp(ctk.CTk):
         p = self.entry_wazuh_port.get().strip()
         u = self.entry_wazuh_user.get().strip()
         pwd = self.entry_wazuh_pass.get().strip()
-        success, msg = test_wazuh_connection(h, p, u, pwd)
+        success, msg = test_wazuh_connection(h, p, u, pwd, self.var_wazuh_ssl.get())
         if success:
             messagebox.showinfo("Başarılı", f"Wazuh bağlantısı kuruldu!\n{msg}")
         else:
@@ -275,15 +290,21 @@ class SOARTriageApp(ctk.CTk):
             "SPLUNK_USERNAME": self.entry_splunk_user.get().strip(),
             "SPLUNK_PASSWORD": self.entry_splunk_pass.get().strip(),
             "SPLUNK_INDEX": self.entry_splunk_index.get().strip(),
+            "SPLUNK_VERIFY_SSL": bool(self.var_splunk_ssl.get()),
             "WAZUH_HOST": self.entry_wazuh_host.get().strip(),
             "WAZUH_PORT": self.entry_wazuh_port.get().strip(),
             "WAZUH_USERNAME": self.entry_wazuh_user.get().strip(),
             "WAZUH_PASSWORD": self.entry_wazuh_pass.get().strip(),
             "WAZUH_MIN_LEVEL": self.entry_wazuh_level.get().strip(),
+            "WAZUH_VERIFY_SSL": bool(self.var_wazuh_ssl.get()),
             "ABUSEIPDB_API_KEY": self.entry_abuse.get().strip(),
             "VIRUSTOTAL_API_KEY": self.entry_vt.get().strip()
         }
-        save_config(new_cfg)
+        try:
+            save_config(new_cfg)
+        except Exception as e:
+            messagebox.showerror("Hata", f"Ayarlar kaydedilemedi:\n{e}")
+            return
         messagebox.showinfo("Kayıt Başarılı", "Tüm ayarlar başarıyla kaydedildi!")
         self.tabview.set("📊 Dashboard & Rapor")
         self.set_status("Hazır")
@@ -325,108 +346,101 @@ class SOARTriageApp(ctk.CTk):
         except Exception as e:
             messagebox.showerror("Hata", f"Rapor dışa aktarılırken hata oluştu:\n{e}")
 
+    # ---------------- ORTAK TRİYAJ AKIŞI ----------------
+    def ui(self, func, *args, **kwargs):
+        """Arka plan thread'inden arayüzü güvenli şekilde günceller (Tkinter thread-safe değildir)."""
+        self.after(0, lambda: func(*args, **kwargs))
+
+    def _set_buttons_state(self, state):
+        for btn in (self.btn_run_splunk, self.btn_run_wazuh, self.btn_manual_ip):
+            btn.configure(state=state)
+
+    def start_triage(self, name, collect_ips):
+        """collect_ips: arka planda çalışıp IP listesi döndüren fonksiyon."""
+        if not self.triage_lock.acquire(blocking=False):
+            messagebox.showinfo("Meşgul", "Devam eden bir triyaj var, lütfen bitmesini bekleyin.")
+            return
+
+        abuse_key, vt_key = triage_core.get_api_keys()
+        if not abuse_key and not vt_key:
+            self.triage_lock.release()
+            messagebox.showwarning(
+                "API Anahtarı Yok",
+                "AbuseIPDB veya VirusTotal API anahtarı girilmemiş.\n"
+                "Ayarlar > Tehdit İstihbaratı sekmesinden en az birini girin."
+            )
+            self.tabview.set("⚙️ Entegrasyon & Ayarlar")
+            return
+
+        self._set_buttons_state("disabled")
+        threading.Thread(
+            target=self._run_triage, args=(name, collect_ips, abuse_key, vt_key), daemon=True
+        ).start()
+
+    def _run_triage(self, name, collect_ips, abuse_key, vt_key):
+        try:
+            self.ui(self.set_status, f"{name} taranıyor...")
+            ips = collect_ips()
+            if not ips:
+                self.ui(self.set_status, f"{name}: IP bulunamadı.")
+                self.ui(messagebox.showwarning, "Sonuç Yok", f"{name} kaynağında analiz edilecek IP bulunamadı.")
+                return
+
+            self.ui(self.set_status, f"{len(ips)} IP bulundu, triyajlanıyor...")
+            results = triage_core.triage_ips(ips, abuse_key=abuse_key, vt_key=vt_key)
+
+            self.ui(self.load_report_table)
+            criticals = [r for r in results if r.get("decision") == "CRITICAL"]
+            notify_critical_threats(criticals)
+
+            errors = sum(1 for r in results if r.get("decision") == "ERROR")
+            if not results:
+                self.ui(self.set_status, "Geçerli (public) IP yok.")
+                self.ui(messagebox.showwarning, "Sonuç Yok", "IP'ler geçersiz veya özel (private) adres.")
+            elif errors:
+                self.ui(self.set_status, f"{name} tamamlandı ({errors} IP sorgulanamadı).")
+                self.ui(messagebox.showwarning, "Eksik Sonuç",
+                        f"{errors} IP için istihbarat servislerinden yanıt alınamadı (ERROR).\n"
+                        "API anahtarlarını ve kotanızı kontrol edin.")
+            else:
+                self.ui(self.set_status, f"{name} triyajı tamamlandı.")
+        except Exception as e:
+            self.ui(self.set_status, f"{name} hatası.")
+            self.ui(messagebox.showerror, "Hata", f"{name} sırasında hata oluştu:\n{e}")
+        finally:
+            self.triage_lock.release()
+            self.ui(self._set_buttons_state, "normal")
+
     # SPLUNK İŞLEMLERİ
     def start_splunk_triage_thread(self):
-        threading.Thread(target=self.run_splunk_triage, daemon=True).start()
-
-    def run_splunk_triage(self):
-        self.btn_run_splunk.configure(state="disabled")
-        self.set_status("Splunk taranıyor...")
-        
         cfg = load_config()
-        ips = get_ips_from_splunk(
+        self.start_triage("Splunk", lambda: get_ips_from_splunk(
             index_name=cfg.get("SPLUNK_INDEX"),
             host=cfg.get("SPLUNK_HOST"),
             port=cfg.get("SPLUNK_PORT"),
             username=cfg.get("SPLUNK_USERNAME"),
-            password=cfg.get("SPLUNK_PASSWORD")
-        )
-
-        if ips:
-            self.set_status(f"{len(ips)} IP bulundu, triyajlanıyor...")
-            save_ips_to_file(ips)
-            
-            if hasattr(triage_core, "process_ip_list"):
-                triage_core.process_ip_list()
-            elif hasattr(triage_core, "main"):
-                triage_core.main()
-
-            self.load_report_table()
-            self.check_and_trigger_notifications()
-            self.set_status("Splunk triyajı tamamlandı.")
-        else:
-            self.set_status("Splunk'ta IP bulunamadı.")
-            messagebox.showwarning("Sonuç Yok", "Belirtilen index'te IP bulunamadı.")
-
-        self.btn_run_splunk.configure(state="normal")
+            password=cfg.get("SPLUNK_PASSWORD"),
+            verify_ssl=cfg.get("SPLUNK_VERIFY_SSL", True)
+        ))
 
     # WAZUH İŞLEMLERİ
     def start_wazuh_triage_thread(self):
-        threading.Thread(target=self.run_wazuh_triage, daemon=True).start()
-
-    def run_wazuh_triage(self):
-        self.btn_run_wazuh.configure(state="disabled")
-        self.set_status("Wazuh alarmları taranıyor...")
-
         cfg = load_config()
-        ips = get_ips_from_wazuh(
+        self.start_triage("Wazuh", lambda: get_ips_from_wazuh(
             host=cfg.get("WAZUH_HOST"),
             port=cfg.get("WAZUH_PORT", "55000"),
             username=cfg.get("WAZUH_USERNAME"),
             password=cfg.get("WAZUH_PASSWORD"),
-            min_level=cfg.get("WAZUH_MIN_LEVEL", "3")
-        )
-
-        if ips:
-            self.set_status(f"{len(ips)} IP yakalandı, triyajlanıyor...")
-            save_ips_to_file(ips)
-
-            if hasattr(triage_core, "process_ip_list"):
-                triage_core.process_ip_list()
-            elif hasattr(triage_core, "main"):
-                triage_core.main()
-
-            self.load_report_table()
-            self.check_and_trigger_notifications()
-            self.set_status("Wazuh triyajı tamamlandı.")
-        else:
-            self.set_status("Wazuh'ta IP bulunamadı.")
-            messagebox.showwarning("Sonuç Yok", "Wazuh alarmlarında eşleşen IP adresi bulunamadı.")
-
-        self.btn_run_wazuh.configure(state="normal")
+            min_level=cfg.get("WAZUH_MIN_LEVEL", "3"),
+            verify_ssl=cfg.get("WAZUH_VERIFY_SSL", True)
+        ))
 
     # MANUEL IP
     def start_manual_ip_thread(self):
         ip = self.manual_ip_entry.get().strip()
         if not ip:
             return
-        threading.Thread(target=self.run_manual_ip, args=(ip,), daemon=True).start()
-
-    def run_manual_ip(self, ip):
-        self.set_status(f"{ip} analiz ediliyor...")
-        save_ips_to_file([ip])
-        if hasattr(triage_core, "process_ip_list"):
-            triage_core.process_ip_list()
-        elif hasattr(triage_core, "main"):
-            triage_core.main()
-
-        self.load_report_table()
-        self.check_and_trigger_notifications()
-        self.set_status("Analiz tamamlandı.")
-
-    def check_and_trigger_notifications(self):
-        if not os.path.exists(REPORT_FILE):
-            return
-        try:
-            df = pd.read_csv(REPORT_FILE)
-            if df.empty or "decision" not in df.columns:
-                return
-            
-            criticals = df[df["decision"] == "CRITICAL"].to_dict(orient="records")
-            if criticals:
-                notify_critical_threats(criticals)
-        except Exception as e:
-            print(f"[-] Bildirim kontrol hatası: {e}")
+        self.start_triage("Manuel analiz", lambda: [ip])
 
     def load_report_table(self):
         if not os.path.exists(REPORT_FILE):
@@ -434,8 +448,6 @@ class SOARTriageApp(ctk.CTk):
 
         try:
             df = pd.read_csv(REPORT_FILE)
-            if df.empty:
-                return
 
             for item in self.tree.get_children():
                 self.tree.delete(item)
@@ -452,12 +464,17 @@ class SOARTriageApp(ctk.CTk):
                 ]
                 self.tree.insert("", "end", values=values)
 
+            if df.empty or "decision" not in df.columns:
+                for card in (self.card_total, self.card_critical, self.card_suspicious, self.card_clean):
+                    card.configure(text="0")
+                return
+
             self.card_total.configure(text=str(len(df)))
             self.card_critical.configure(text=str(len(df[df["decision"] == "CRITICAL"])))
             self.card_suspicious.configure(text=str(len(df[df["decision"] == "SUSPICIOUS"])))
             self.card_clean.configure(text=str(len(df[df["decision"] == "CLEAN"])))
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[-] Rapor tablosu yüklenemedi: {e}")
 
 if __name__ == "__main__":
     app = SOARTriageApp()

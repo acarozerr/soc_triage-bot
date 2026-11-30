@@ -2,8 +2,32 @@ import json
 import os
 from pathlib import Path
 
+try:
+    import keyring
+    from keyring.errors import KeyringError
+except ImportError:  # keyring kurulu değilse dosyaya düşülür
+    keyring = None
+    KeyringError = Exception
+
 CONFIG_DIR = Path.home() / ".soar_triage"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+
+# Çalışma verileri (cache, rapor) her zaman bu klasörde tutulur.
+# Böylece uygulama hangi klasörden başlatılırsa başlatılsın aynı dosyalar kullanılır.
+DATA_DIR = CONFIG_DIR
+CACHE_FILE = DATA_DIR / "cache.json"
+REPORT_FILE = DATA_DIR / "triage_report.csv"
+
+KEYRING_SERVICE = "soc-soar-triage"
+
+# Bu alanlar config.json'a düz metin yazılmaz; işletim sisteminin anahtar kasasında
+# (Windows Credential Manager / macOS Keychain) saklanır.
+SECRET_KEYS = (
+    "SPLUNK_PASSWORD",
+    "WAZUH_PASSWORD",
+    "ABUSEIPDB_API_KEY",
+    "VIRUSTOTAL_API_KEY",
+)
 
 DEFAULT_CONFIG = {
     # Splunk
@@ -12,39 +36,106 @@ DEFAULT_CONFIG = {
     "SPLUNK_USERNAME": "admin",
     "SPLUNK_PASSWORD": "",
     "SPLUNK_INDEX": "",
+    "SPLUNK_VERIFY_SSL": True,
     # Wazuh
     "WAZUH_HOST": "",
     "WAZUH_PORT": "55000",
     "WAZUH_USERNAME": "wazuh-wui",
     "WAZUH_PASSWORD": "",
     "WAZUH_MIN_LEVEL": "3",
+    "WAZUH_VERIFY_SSL": True,
     # Threat Intel
     "ABUSEIPDB_API_KEY": "",
-    "VIRUSTOTAL_API_KEY": ""
+    "VIRUSTOTAL_API_KEY": "",
 }
 
-def load_config():
-    if not CONFIG_DIR.exists():
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    
-    if not CONFIG_FILE.exists():
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
 
+def _ensure_dir():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(CONFIG_DIR, 0o700)
+
+
+def keyring_available():
+    if keyring is None:
+        return False
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            for k, v in DEFAULT_CONFIG.items():
-                data.setdefault(k, v)
-            return data
+        backend = keyring.get_keyring()
+        # "fail" backend'i gerçek bir kasa değildir
+        return "fail" not in type(backend).__module__
     except Exception:
-        return DEFAULT_CONFIG.copy()
+        return False
+
+
+def _get_secret(name):
+    try:
+        return keyring.get_password(KEYRING_SERVICE, name) or ""
+    except KeyringError:
+        return ""
+
+
+def _set_secret(name, value):
+    if value:
+        keyring.set_password(KEYRING_SERVICE, name, value)
+    else:
+        try:
+            keyring.delete_password(KEYRING_SERVICE, name)
+        except KeyringError:
+            pass  # zaten yok
+
+
+def _write_file(data):
+    _ensure_dir()
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+    if os.name == "posix":
+        os.chmod(CONFIG_FILE, 0o600)
+
+
+def load_config():
+    _ensure_dir()
+
+    data = {}
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            data = {}
+
+    cfg = DEFAULT_CONFIG.copy()
+    cfg.update(data)
+
+    if keyring_available():
+        # Eski sürümlerden kalan düz metin sırları kasaya taşı ve dosyadan sil
+        migrated = False
+        for name in SECRET_KEYS:
+            plain = data.get(name)
+            if plain:
+                _set_secret(name, plain)
+                migrated = True
+        if migrated:
+            _write_file({k: v for k, v in cfg.items() if k not in SECRET_KEYS})
+
+        for name in SECRET_KEYS:
+            cfg[name] = _get_secret(name)
+
+    return cfg
+
 
 def save_config(cfg_dict):
-    if not CONFIG_DIR.exists():
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg_dict, f, indent=4)
+    cfg = DEFAULT_CONFIG.copy()
+    cfg.update(cfg_dict)
+
+    if keyring_available():
+        for name in SECRET_KEYS:
+            _set_secret(name, cfg.get(name, ""))
+        _write_file({k: v for k, v in cfg.items() if k not in SECRET_KEYS})
+    else:
+        # Kasa yoksa (ör. masaüstü oturumu olmayan Linux) dosyaya yazılır;
+        # POSIX'te dosya izni yalnızca kullanıcıya açıktır.
+        _write_file(cfg)
+
 
 def is_configured():
     cfg = load_config()
