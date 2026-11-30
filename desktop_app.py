@@ -231,7 +231,21 @@ class SOARTriageApp(ctk.CTk):
         self.entry_abuse = self.create_form_entry(tab_api, "AbuseIPDB API Key:", cfg.get("ABUSEIPDB_API_KEY", ""), show="*")
         self.entry_vt = self.create_form_entry(tab_api, "VirusTotal API Key:", cfg.get("VIRUSTOTAL_API_KEY", ""), show="*")
         info_api = ctk.CTkLabel(tab_api, text="💡 Bu anahtarlar IP ve hash istihbaratı sorgularında skorlama amacıyla kullanılır.", text_color="gray")
-        info_api.pack(anchor="w", padx=15, pady=10)
+        info_api.pack(anchor="w", padx=15, pady=(4, 10))
+
+        ctk.CTkLabel(tab_api, text="Sorgu Hızı ve Günlük Kota", font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=15, pady=(10, 6))
+        self.entry_delay = self.create_form_entry(tab_api, "VirusTotal Sorgu Aralığı (sn):", cfg.get("VIRUSTOTAL_DELAY_SECONDS", "15"))
+        self.entry_abuse_limit = self.create_form_entry(tab_api, "AbuseIPDB Günlük Limit:", cfg.get("ABUSEIPDB_DAILY_LIMIT", "1000"))
+        self.entry_vt_limit = self.create_form_entry(tab_api, "VirusTotal Günlük Limit:", cfg.get("VIRUSTOTAL_DAILY_LIMIT", "500"))
+        ctk.CTkLabel(
+            tab_api,
+            text="Ücretsiz plan: VirusTotal dakikada 4 / günde 500, AbuseIPDB günde 1000 sorgu. "
+                 "Aralık yalnızca VirusTotal sorgularına uygulanır; ücretli planda aralığı 0, limiti 0 (sınırsız) yapabilirsiniz.",
+            text_color="gray", wraplength=620, justify="left"
+        ).pack(anchor="w", padx=15, pady=(4, 2))
+        self.quota_label = ctk.CTkLabel(tab_api, text="", text_color="gray")
+        self.quota_label.pack(anchor="w", padx=15, pady=(2, 10))
+        self.refresh_quota_label()
 
         if keyring_available():
             secret_note = "🔒 Şifreler ve API anahtarları işletim sisteminin anahtar kasasında saklanır."
@@ -261,6 +275,18 @@ class SOARTriageApp(ctk.CTk):
 
     def set_status(self, text):
         self.status_label.configure(text=text)
+
+    def refresh_quota_label(self):
+        try:
+            usage = triage_core.get_quota_usage()
+        except Exception as e:
+            self.quota_label.configure(text=f"Kota bilgisi okunamadı: {e}")
+            return
+        parts = []
+        for service, (used, limit) in usage.items():
+            label = triage_core.SERVICE_LABELS[service]
+            parts.append(f"{label}: {used}/{limit if limit > 0 else '∞'}")
+        self.quota_label.configure(text="📊 Bugünkü kullanım (UTC) — " + " | ".join(parts))
 
     def test_splunk(self):
         h = self.entry_splunk_host.get().strip()
@@ -300,13 +326,32 @@ class SOARTriageApp(ctk.CTk):
             "WAZUH_LOOKBACK_HOURS": self.entry_wazuh_hours.get().strip(),
             "WAZUH_VERIFY_SSL": bool(self.var_wazuh_ssl.get()),
             "ABUSEIPDB_API_KEY": self.entry_abuse.get().strip(),
-            "VIRUSTOTAL_API_KEY": self.entry_vt.get().strip()
+            "VIRUSTOTAL_API_KEY": self.entry_vt.get().strip(),
+            "VIRUSTOTAL_DELAY_SECONDS": self.entry_delay.get().strip(),
+            "ABUSEIPDB_DAILY_LIMIT": self.entry_abuse_limit.get().strip(),
+            "VIRUSTOTAL_DAILY_LIMIT": self.entry_vt_limit.get().strip(),
         }
+
+        for key, label in (("VIRUSTOTAL_DELAY_SECONDS", "VirusTotal sorgu aralığı"),
+                           ("ABUSEIPDB_DAILY_LIMIT", "AbuseIPDB günlük limit"),
+                           ("VIRUSTOTAL_DAILY_LIMIT", "VirusTotal günlük limit")):
+            if not new_cfg[key].isdigit():
+                messagebox.showerror("Geçersiz Değer", f"{label} 0 veya pozitif bir tam sayı olmalı.")
+                return
+
+        if new_cfg["VIRUSTOTAL_API_KEY"] and int(new_cfg["VIRUSTOTAL_DELAY_SECONDS"]) < 15:
+            if not messagebox.askyesno(
+                "Sorgu Aralığı Düşük",
+                "Ücretsiz VirusTotal planı dakikada 4 istekle sınırlıdır; 15 sn altındaki aralık "
+                "429 (istek sınırı) hatalarına yol açabilir.\n\nÜcretli plan kullanıyorsanız devam edin. Kaydedilsin mi?"
+            ):
+                return
         try:
             save_config(new_cfg)
         except Exception as e:
             messagebox.showerror("Hata", f"Ayarlar kaydedilemedi:\n{e}")
             return
+        self.refresh_quota_label()
         messagebox.showinfo("Kayıt Başarılı", "Tüm ayarlar başarıyla kaydedildi!")
         self.tabview.set("📊 Dashboard & Rapor")
         self.set_status("Hazır")
@@ -389,16 +434,27 @@ class SOARTriageApp(ctk.CTk):
                 return
 
             self.ui(self.set_status, f"{len(ips)} IP bulundu, triyajlanıyor...")
-            results = triage_core.triage_ips(ips, abuse_key=abuse_key, vt_key=vt_key)
+            summary = {}
+            results = triage_core.triage_ips(ips, abuse_key=abuse_key, vt_key=vt_key, summary=summary)
 
             self.ui(self.load_report_table)
+            self.ui(self.refresh_quota_label)
             criticals = [r for r in results if r.get("decision") == "CRITICAL"]
             notify_critical_threats(criticals)
 
             errors = sum(1 for r in results if r.get("decision") == "ERROR")
+            partial = sum(1 for r in results if r.get("source") == "API (EKSİK)")
+            exhausted = summary.get("exhausted", {})
             if not results:
                 self.ui(self.set_status, "Geçerli (public) IP yok.")
                 self.ui(messagebox.showwarning, "Sonuç Yok", "IP'ler geçersiz veya özel (private) adres.")
+            elif exhausted:
+                reasons = "\n".join(f"• {triage_core.SERVICE_LABELS[s]}: {r}" for s, r in exhausted.items())
+                self.ui(self.set_status, f"{name} tamamlandı (kota sınırı).")
+                self.ui(messagebox.showwarning, "Kota Sınırı",
+                        f"Bazı servisler kota/istek sınırı nedeniyle atlandı:\n{reasons}\n\n"
+                        f"{partial} IP eksik veya hiç sorgulanamadı. Bu sonuçlar cache'lenmedi; "
+                        "kota yenilendiğinde tekrar taranabilir.")
             elif errors:
                 self.ui(self.set_status, f"{name} tamamlandı ({errors} IP sorgulanamadı).")
                 self.ui(messagebox.showwarning, "Eksik Sonuç",

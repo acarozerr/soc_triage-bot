@@ -48,6 +48,11 @@ DEFAULT_CONFIG = {
     # Threat Intel
     "ABUSEIPDB_API_KEY": "",
     "VIRUSTOTAL_API_KEY": "",
+    # Sorgu hızı / kota (ücretsiz plan varsayılanları; 0 = sınırsız / beklemesiz).
+    # Aralık yalnızca VirusTotal sorgularına uygulanır (ücretsiz: dakikada 4 istek).
+    "VIRUSTOTAL_DELAY_SECONDS": "15",
+    "ABUSEIPDB_DAILY_LIMIT": "1000",
+    "VIRUSTOTAL_DAILY_LIMIT": "500",
 }
 
 

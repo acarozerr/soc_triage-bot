@@ -4,6 +4,7 @@ import time
 import csv
 import json
 import ipaddress
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -19,8 +20,21 @@ FIELDNAMES = [
     "vt_malicious", "vt_suspicious", "decision", "source", "timestamp"
 ]
 
-# Ücretsiz VirusTotal kotası dakikada 4 istek
-API_DELAY_SECONDS = 15
+ABUSEIPDB = "abuseipdb"
+VIRUSTOTAL = "virustotal"
+SERVICE_LABELS = {ABUSEIPDB: "AbuseIPDB", VIRUSTOTAL: "VirusTotal"}
+
+QUOTA_FILE = DATA_DIR / "quota.json"
+
+# 429 alındığında Retry-After başlığı yoksa beklenecek süre (VT dakika sınırı)
+RATE_LIMIT_WAIT_SECONDS = 60
+
+
+def _to_int(value, default, minimum=0):
+    try:
+        return max(minimum, int(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
 
 
 def get_api_keys():
@@ -31,6 +45,72 @@ def get_api_keys():
     return abuse, vt
 
 
+def get_rate_settings(cfg=None):
+    """Sorgu aralığı (sn) ve servis başına günlük limitler."""
+    cfg = cfg or load_config()
+    return {
+        "delay": _to_int(cfg.get("VIRUSTOTAL_DELAY_SECONDS"), 15),
+        "limits": {
+            ABUSEIPDB: _to_int(cfg.get("ABUSEIPDB_DAILY_LIMIT"), 1000),
+            VIRUSTOTAL: _to_int(cfg.get("VIRUSTOTAL_DAILY_LIMIT"), 500),
+        },
+    }
+
+
+# ---------------- GÜNLÜK KOTA SAYACI ----------------
+class QuotaTracker:
+    """Servis başına gün içinde gönderilen istekleri sayar (her iki servis de UTC gece yarısı sıfırlanır)."""
+
+    def __init__(self, limits, path=None):
+        self.limits = limits
+        self.path = Path(path or QUOTA_FILE)
+        self.data = self._load()
+
+    @staticmethod
+    def _today():
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if data.get("date") != self._today():
+            data = {"date": self._today()}
+        return data
+
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=4)
+
+    def used(self, service):
+        if self.data.get("date") != self._today():  # gün değişti
+            self.data = {"date": self._today()}
+        return int(self.data.get(service, 0))
+
+    def remaining(self, service):
+        limit = self.limits.get(service, 0)
+        return None if limit <= 0 else max(0, limit - self.used(service))  # 0 = sınırsız
+
+    def available(self, service):
+        remaining = self.remaining(service)
+        return remaining is None or remaining > 0
+
+    def record(self, service):
+        self.data[service] = self.used(service) + 1
+        self._save()
+
+
+def get_quota_usage():
+    """Arayüz için bugünkü kullanım: {servis: (kullanılan, limit)}."""
+    rate = get_rate_settings()
+    tracker = QuotaTracker(rate["limits"])
+    return {s: (tracker.used(s), rate["limits"][s]) for s in (ABUSEIPDB, VIRUSTOTAL)}
+
+
+# ---------------- CACHE ----------------
 def load_cache():
     if CACHE_FILE.exists():
         try:
@@ -55,82 +135,147 @@ def is_valid_ip(ip_str):
         return False
 
 
-def check_abuseipdb(ip_address, api_key):
-    if not api_key:
-        print(" [!] AbuseIPDB API anahtarı girilmemiş")
-        return None
+# ---------------- API SORGULARI ----------------
+def _retry_after(response):
+    try:
+        return max(1, int(response.headers.get("Retry-After", "")))
+    except (TypeError, ValueError):
+        return RATE_LIMIT_WAIT_SECONDS
 
+
+def check_abuseipdb(ip_address, api_key):
+    """(veri | None, HTTP durum kodu | None, Retry-After sn) döndürür."""
     url = "https://api.abuseipdb.com/api/v2/check"
-    headers = {
-        "Accept": "application/json",
-        "Key": api_key
-    }
-    params = {
-        "ipAddress": ip_address,
-        "maxAgeInDays": "90"
-    }
+    headers = {"Accept": "application/json", "Key": api_key}
+    params = {"ipAddress": ip_address, "maxAgeInDays": "90"}
 
     try:
         response = requests.get(url, headers=headers, params=params, timeout=10)
         if response.status_code == 200:
-            return response.json().get("data", {})
+            return response.json().get("data", {}), 200, None
         print(f" [!] AbuseIPDB HTTP {response.status_code}")
-        return None
+        return None, response.status_code, _retry_after(response)
     except requests.exceptions.RequestException as e:
         print(f" [!] AbuseIPDB Hatası: {e}")
-        return None
+        return None, None, None
 
 
 def check_virustotal(ip_address, api_key):
-    if not api_key:
-        print(" [!] VirusTotal API anahtarı girilmemiş")
-        return None
-
+    """(veri | None, HTTP durum kodu | None, Retry-After sn) döndürür."""
     url = f"https://www.virustotal.com/api/v3/ip_addresses/{ip_address}"
-    headers = {
-        "x-apikey": api_key,
-        "accept": "application/json"
-    }
+    headers = {"x-apikey": api_key, "accept": "application/json"}
 
     try:
         response = requests.get(url, headers=headers, timeout=10)
         if response.status_code == 200:
-            return response.json().get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+            stats = response.json().get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+            return stats, 200, None
         print(f" [!] VirusTotal HTTP {response.status_code}")
-        return None
+        return None, response.status_code, _retry_after(response)
     except requests.exceptions.RequestException as e:
         print(f" [!] VirusTotal Hatası: {e}")
+        return None, None, None
+
+
+CHECKERS = {ABUSEIPDB: check_abuseipdb, VIRUSTOTAL: check_virustotal}
+
+
+def _query_service(service, ip, key, quota, exhausted):
+    """Kota ve 429 kontrolüyle tek bir servisi sorgular; veri ya da None döndürür."""
+    if service in exhausted:
+        return None
+    if not quota.available(service):
+        exhausted[service] = "günlük kota doldu"
+        print(f" [!] {SERVICE_LABELS[service]} günlük kotası doldu, bu servis atlanıyor.")
         return None
 
+    for attempt in range(2):
+        quota.record(service)
+        data, status, wait = CHECKERS[service](ip, key)
+        if status != 429:
+            return data
+        if attempt == 0:
+            print(f" [!] {SERVICE_LABELS[service]} istek sınırı (429), {wait} sn beklenip tekrar denenecek...")
+            time.sleep(wait)
 
-def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE):
-    """IP listesini triyajlar, raporu output_csv'ye yazar ve sonuç listesini döndürür."""
+    # Bekledikten sonra da 429: büyük ihtimalle günlük kota sunucu tarafında doldu
+    exhausted[service] = "servis istek sınırı (429)"
+    print(f" [!] {SERVICE_LABELS[service]} tekrar 429 döndü, bu tarama boyunca atlanacak.")
+    return None
+
+
+# ---------------- TRİYAJ ----------------
+def _cache_covers(record, services):
+    # 'sources' alanı olmayan eski kayıtlar iki servisten de gelmiştir
+    return set(services) <= set(record.get("sources", [ABUSEIPDB, VIRUSTOTAL]))
+
+
+def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
+               delay_seconds=None, quota=None, summary=None):
+    """
+    IP listesini triyajlar, raporu output_csv'ye yazar ve sonuç listesini döndürür.
+    delay_seconds: iki canlı sorgu arasındaki en kısa süre (None = ayarlardan)
+    summary: verilirse doldurulur -> {"exhausted": {servis: neden}, "api_queries": n, "cache_hits": n}
+    """
     if abuse_key is None or vt_key is None:
         cfg_abuse, cfg_vt = get_api_keys()
         abuse_key = cfg_abuse if abuse_key is None else abuse_key
         vt_key = cfg_vt if vt_key is None else vt_key
+
+    rate = get_rate_settings()
+    delay = rate["delay"] if delay_seconds is None else delay_seconds
+    quota = quota or QuotaTracker(rate["limits"])
+
+    keys = {ABUSEIPDB: abuse_key, VIRUSTOTAL: vt_key}
+    services = [s for s, k in keys.items() if k]  # anahtarı girilmiş servisler
 
     unique_ips = list(dict.fromkeys(ip.strip() for ip in ips if ip.strip()))
     print(f"[*] Toplam: {len(ips)} -> Benzersiz IP sayısı: {len(unique_ips)}")
 
     cache = load_cache()
     results = []
+    exhausted = {}
+    api_queries = cache_hits = 0
+    last_vt_call = None
 
     for idx, ip in enumerate(unique_ips, 1):
         if not is_valid_ip(ip):
             print(f"[{idx}/{len(unique_ips)}] {ip} -> Geçersiz veya Özel IP (Private/RFC1918). Atlanıyor.")
             continue
 
-        if ip in cache:
+        if ip in cache and _cache_covers(cache[ip], services):
             print(f"[{idx}/{len(unique_ips)}] {ip} -> [CACHE HIT] Diskten okundu, kota harcanmadı.")
             data = dict(cache[ip])
             data["source"] = "CACHE"
             results.append(data)
+            cache_hits += 1
             continue
 
-        print(f"[{idx}/{len(unique_ips)}] {ip} -> [API SORGUSU] Canlı veri çekiliyor...")
-        abuse_data = check_abuseipdb(ip, abuse_key)
-        vt_stats = check_virustotal(ip, vt_key)
+        # Kotası dolan servisleri beklemeden önce ele (boşuna beklenmesin)
+        for s in services:
+            if s not in exhausted and not quota.available(s):
+                exhausted[s] = "günlük kota doldu"
+                print(f" [!] {SERVICE_LABELS[s]} günlük kotası doldu, bu servis atlanıyor.")
+
+        active = [s for s in services if s not in exhausted]
+        if active:
+            # Dakika sınırı yalnızca VirusTotal'da var (ücretsiz: 4/dk); AbuseIPDB beklemez.
+            # Aralık, önceki VT sorgusunun başlangıcından ölçülür.
+            if VIRUSTOTAL in active:
+                if last_vt_call is not None and delay > 0:
+                    wait = delay - (time.monotonic() - last_vt_call)
+                    if wait > 0:
+                        time.sleep(wait)
+                last_vt_call = time.monotonic()
+            print(f"[{idx}/{len(unique_ips)}] {ip} -> [API SORGUSU] Canlı veri çekiliyor...")
+            answers = {s: _query_service(s, ip, keys[s], quota, exhausted) for s in active}
+            api_queries += 1
+        else:
+            print(f"[{idx}/{len(unique_ips)}] {ip} -> Kullanılabilir servis yok (kota/anahtar), sorgulanmadı.")
+            answers = {}
+
+        abuse_data = answers.get(ABUSEIPDB)
+        vt_stats = answers.get(VIRUSTOTAL)
 
         abuse_score = abuse_data.get("abuseConfidenceScore", 0) if abuse_data else 0
         country = abuse_data.get("countryCode", "Unknown") if abuse_data else "Unknown"
@@ -149,6 +294,7 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE):
         else:
             decision = "CLEAN"
 
+        answered = [s for s, v in answers.items() if v is not None]
         ip_record = {
             "ip": ip,
             "country": country,
@@ -157,13 +303,14 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE):
             "vt_malicious": vt_malicious,
             "vt_suspicious": vt_suspicious,
             "decision": decision,
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "sources": answered,
         }
 
-        complete = abuse_data is not None and vt_stats is not None
+        complete = bool(services) and set(answered) == set(services)
         if complete:
-            # Yalnızca iki kaynaktan da başarılı yanıt geldiyse cache'le;
-            # aksi halde hatalı sonuç kalıcı hale gelir.
+            # Yalnızca anahtarı girilmiş tüm servisler yanıt verdiyse cache'le;
+            # aksi halde eksik/hatalı sonuç kalıcı hale gelir.
             cache[ip] = ip_record
             save_cache(cache)
 
@@ -173,14 +320,16 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE):
 
         print(f"    └─ Karar: {decision} | Abuse: %{abuse_score} | VT: {vt_malicious} motor")
 
-        if idx < len(unique_ips):
-            time.sleep(API_DELAY_SECONDS)
-
     Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
     with open(output_csv, mode="w", newline="", encoding="utf-8") as csvfile:
-        writer = csv.DictWriter(csvfile, fieldnames=FIELDNAMES)
+        writer = csv.DictWriter(csvfile, fieldnames=FIELDNAMES, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(results)
+
+    if summary is not None:
+        summary.update({"exhausted": dict(exhausted), "api_queries": api_queries, "cache_hits": cache_hits})
+    for service, reason in exhausted.items():
+        print(f"[!] {SERVICE_LABELS[service]}: {reason}")
 
     print(f"\n[+] Triyaj tamamlandı! Rapor: {output_csv}")
     return results
