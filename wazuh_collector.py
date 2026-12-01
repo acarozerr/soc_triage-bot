@@ -4,13 +4,14 @@ Wazuh alarmlarından IP toplama.
 Wazuh 4.x'te alarmlar Manager API'de (55000) değil, Wazuh Indexer'da (OpenSearch, genelde 9200)
 `wazuh-alerts-*` index'lerinde tutulur. Bu modül doğrudan Indexer'ı sorgular.
 """
+import sys
 import warnings
 from pathlib import Path
 
 import requests
 import urllib3
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 ALERTS_INDEX = "wazuh-alerts-*"
 IP_FIELDS = ("data.srcip", "data.dstip")

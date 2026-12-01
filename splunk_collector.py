@@ -1,11 +1,13 @@
 import os
 import re
+import sys
 import json
 from pathlib import Path
 import splunklib.client as client
 from dotenv import load_dotenv
+from config_manager import DATA_DIR
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 # Splunk index adları: harf, rakam, alt çizgi, tire (SPL enjeksiyonunu önler)
 INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$")
@@ -83,7 +85,8 @@ def get_ips_from_splunk(index_name="main", lookback_hours=24, host=None, port=No
 
 def save_ips_to_file(ips, filename="ips.txt"):
     """IP listesini dosyaya kaydeder."""
-    target_path = BASE_DIR / filename
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = DATA_DIR / filename
     with open(target_path, "w", encoding="utf-8") as f:
         for ip in ips:
             f.write(f"{ip}\n")
