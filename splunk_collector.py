@@ -35,20 +35,25 @@ def test_splunk_connection(host=None, port=None, username=None, password=None, v
     except Exception as e:
         return False, str(e)
 
-def get_ips_from_splunk(index_name="main", time_range="0", host=None, port=None, username=None, password=None, verify_ssl=True):
+def get_ips_from_splunk(index_name="main", lookback_hours=24, host=None, port=None, username=None, password=None, verify_ssl=True):
     """Splunk REST API üzerinden belirtilen index'teki benzersiz IP'leri çeker.
     Hata durumunda RuntimeError fırlatır (boş liste "IP yok" anlamına gelir)."""
     try:
         validate_index_name(index_name)
-        if not re.fullmatch(r"[0-9a-zA-Z@+\-]+", str(time_range)):
-            raise ValueError(f"Geçersiz zaman aralığı: {time_range!r}")
+        try:
+            hours = int(str(lookback_hours).strip())
+        except (TypeError, ValueError):
+            raise ValueError(f"Geçersiz zaman aralığı: {lookback_hours!r}") from None
+        if hours < 0:
+            raise ValueError(f"Geçersiz zaman aralığı: {lookback_hours!r}")
+        earliest = "0" if hours == 0 else f"-{hours}h"
         service = get_splunk_service(host, port, username, password, verify_ssl)
     except Exception as e:
         # Boş liste "IP yok" anlamına gelir; hatayı arayüze ilet
         raise RuntimeError(f"Splunk bağlantı hatası: {e}") from e
 
     search_query = rf'''
-    search index={index_name} earliest={time_range}
+    search index={index_name} earliest={earliest}
     | rex max_match=0 "(?<extracted_ip>\b(?:[0-9]{{1,3}}\.){{3}}[0-9]{{1,3}}\b)"
     | mvexpand extracted_ip
     | dedup extracted_ip

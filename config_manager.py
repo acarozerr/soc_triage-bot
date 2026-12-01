@@ -37,6 +37,7 @@ DEFAULT_CONFIG = {
     "SPLUNK_PASSWORD": "",
     "SPLUNK_INDEX": "",
     "SPLUNK_VERIFY_SSL": True,
+    "SPLUNK_LOOKBACK_HOURS": "24",  # 0 = tüm zamanlar
     # Wazuh Indexer (OpenSearch) - alarmlar burada tutulur
     "WAZUH_HOST": "",
     "WAZUH_PORT": "9200",
