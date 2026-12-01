@@ -10,8 +10,16 @@ TXT, IoC-JSON ve CSV raporları dışa aktarılır, kritik bulgular için masaü
 
 - **Windows:** `SOC-Triage-windows.zip` dosyasını açın ve `SOC-Triage.exe` dosyasını çalıştırın.
   Uygulama imzasız olduğu için SmartScreen uyarısı çıkabilir: **Ek bilgi** → **Yine de çalıştır**.
-- **macOS:** `SOC-Triage-macos.zip` dosyasını açın, `SOC-Triage.app` üzerine sağ tıklayıp **Aç** deyin
-  (imzasız olduğu için Gatekeeper ilk açılışta onay ister).
+- **macOS:** `SOC-Triage-macos.zip` dosyasını açın ve `SOC-Triage.app` uygulamasını çalıştırın
+  (Apple Silicon / M serisi Mac'ler için derlenmiştir).
+  Uygulama imzasız olduğu için ilk açılışta *"Apple could not verify…"* uyarısı çıkar:
+  1. Uyarıyı **Bitti** ile kapatın.
+  2. **Sistem Ayarları → Gizlilik ve Güvenlik** sayfasının en altındaki **Yine de Aç** butonuna basın
+     ve şifrenizi girin.
+  3. Uygulamayı tekrar açın. Sonraki açılışlarda uyarı çıkmaz.
+
+  Alternatif olarak Terminal'de `xattr -dr com.apple.quarantine /Applications/SOC-Triage.app`
+  komutunu çalıştırabilirsiniz (yolu uygulamanın bulunduğu yere göre değiştirin).
 
 ## Kaynaktan çalıştır
 
