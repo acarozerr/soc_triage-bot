@@ -16,14 +16,7 @@ TXT, IoC-JSON ve CSV raporları dışa aktarılır, kritik bulgular için masaü
 ## Kaynaktan çalıştır
 
 Python 3 gerekir (Windows'ta kurulumda "Add python.exe to PATH" kutusunu işaretleyin).
-Depoyu indirin ve:
-
-- **Windows:** `baslat.bat` dosyasına çift tıklayın.
-- **macOS:** `baslat.command` dosyasına çift tıklayın (gerekirse `chmod +x baslat.command`).
-
-İlk çalıştırmada sanal ortam oluşturulur ve bağımlılıklar kurulur; sonraki açılışlar hızlıdır.
-
-Elle çalıştırmak için:
+Depoyu indirdikten sonra proje klasöründe:
 
 ```powershell
 python -m venv venv
