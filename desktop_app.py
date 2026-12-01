@@ -35,16 +35,16 @@ from notifier import notify_critical_threats
 # ---------------- TASARIM SİSTEMİ ----------------
 # Koyu operasyon paneli; renkler yalnızca anlam taşır (kritik/şüpheli/temiz/hata).
 THEME = {
-    "bg": "#0B1120",
-    "sidebar": "#0F172A",
-    "card": "#111827",
-    "card_hover": "#162033",
-    "border": "#1E293B",
-    "border_strong": "#334155",
-    "row_alt": "rgba(255,255,255,0.018)",
-    "text": "#E2E8F0",
-    "muted": "#94A3B8",
-    "subtle": "#64748B",
+    "bg": "#232326",
+    "sidebar": "#1C1C1F",
+    "card": "#2B2B2F",
+    "card_hover": "#333338",
+    "border": "#38383E",
+    "border_strong": "#4A4A52",
+    "row_alt": "rgba(255,255,255,0.025)",
+    "text": "#ECECEE",
+    "muted": "#A8A8B0",
+    "subtle": "#92929B",
     "on_accent": "#FFFFFF",
     "accent": "#3B82F6",
     "accent_hover": "#2563EB",
@@ -61,9 +61,9 @@ THEME = {
     "clean": "#22C55E",
     "clean_text": "#86EFAC",
     "clean_soft": "rgba(34,197,94,0.14)",
-    "error": "#64748B",
-    "error_text": "#CBD5E1",
-    "error_soft": "rgba(100,116,139,0.18)",
+    "error": "#86868F",
+    "error_text": "#D4D4D8",
+    "error_soft": "rgba(161,161,170,0.16)",
 }
 
 # Karar -> etiket, ana renk, açık metin rengi, zemin, ikon
@@ -1107,17 +1107,20 @@ class SOARTriageApp(QMainWindow):
 
         empty = QWidget()
         empty_layout = QVBoxLayout(empty)
-        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.setContentsMargins(24, 0, 24, 0)
         empty_layout.setSpacing(6)
         self.empty_icon = QLabel()
         self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_title = make_label("", 15, QFont.Weight.DemiBold, "muted")
+        # Etiketler tam genişlikte, satır kaydırmalı (Ignored politikası ortalı düzende sıfır genişliğe çöker)
+        self.empty_title = make_label("", 15, QFont.Weight.DemiBold, "muted", wrap=True)
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_sub = make_label("", 13, QFont.Weight.Normal, "subtle")
+        self.empty_sub = make_label("", 13, QFont.Weight.Normal, "subtle", wrap=True)
         self.empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addStretch(1)
         empty_layout.addWidget(self.empty_icon)
         empty_layout.addWidget(self.empty_title)
         empty_layout.addWidget(self.empty_sub)
+        empty_layout.addStretch(1)
         self.table_stack.addWidget(empty)
 
         self.model.set_sort_indicator(COL_DECISION, False)
@@ -1144,6 +1147,7 @@ class SOARTriageApp(QMainWindow):
         text = make_label("Ayrıntıları görmek için tablodan bir IP seçin.", 13, QFont.Weight.Normal,
                           "subtle", wrap=True)
         text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.detail_empty_label = text
         empty_layout.addWidget(glyph)
         empty_layout.addSpacing(8)
         empty_layout.addWidget(text)
