@@ -10,7 +10,7 @@ from config_manager import DATA_DIR
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 # Splunk index adları: harf, rakam, alt çizgi, tire (SPL enjeksiyonunu önler)
-INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}$")
+INDEX_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,79}\Z")
 
 def validate_index_name(index_name):
     if not index_name or not INDEX_NAME_RE.match(index_name):
