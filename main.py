@@ -4,7 +4,9 @@ import time
 import csv
 import json
 import ipaddress
-from datetime import datetime, timezone
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -28,6 +30,20 @@ QUOTA_FILE = DATA_DIR / "quota.json"
 
 # 429 alındığında Retry-After başlığı yoksa beklenecek süre (VT dakika sınırı)
 RATE_LIMIT_WAIT_SECONDS = 60
+
+# Önbellekteki sonuç bu süreden eskiyse IP yeniden sorgulanır (itibar zamanla değişir)
+CACHE_TTL_HOURS = 24
+
+# AbuseIPDB'nin dakika sınırı yok; IP'ler bu kadar paralel istekle önceden sorgulanır
+ABUSE_WORKERS = 5
+
+# Excel/LibreOffice bu karakterlerle başlayan hücreyi formül olarak çalıştırır
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value):
+    """Dış kaynaklı metin formül gibi başlıyorsa başına ' ekler (CSV injection)."""
+    return "'" + value if isinstance(value, str) and value.startswith(FORMULA_PREFIXES) else value
 
 
 def _to_int(value, default, minimum=0):
@@ -65,6 +81,7 @@ class QuotaTracker:
         self.limits = limits
         self.path = Path(path or QUOTA_FILE)
         self.data = self._load()
+        self._lock = threading.Lock()  # AbuseIPDB paralel sorgulanır
 
     @staticmethod
     def _today():
@@ -99,8 +116,9 @@ class QuotaTracker:
         return remaining is None or remaining > 0
 
     def record(self, service):
-        self.data[service] = self.used(service) + 1
-        self._save()
+        with self._lock:
+            self.data[service] = self.used(service) + 1
+            self._save()
 
 
 def get_quota_usage():
@@ -227,9 +245,15 @@ def _query_service(service, ip, key, quota, exhausted, cancel=None, on_wait=None
 
 
 # ---------------- TRİYAJ ----------------
-def _cache_covers(record, services):
+def _cache_usable(record, services):
+    """Kayıt şu an anahtarı olan tüm servisleri kapsıyor ve CACHE_TTL_HOURS'tan yeni mi?"""
+    try:
+        age = datetime.now() - datetime.strptime(record["timestamp"], "%Y-%m-%d %H:%M:%S")
+    except (KeyError, TypeError, ValueError):
+        return False
     # 'sources' alanı olmayan eski kayıtlar iki servisten de gelmiştir
-    return set(services) <= set(record.get("sources", [ABUSEIPDB, VIRUSTOTAL]))
+    covers = set(services) <= set(record.get("sources", [ABUSEIPDB, VIRUSTOTAL]))
+    return covers and age < timedelta(hours=CACHE_TTL_HOURS)
 
 
 def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
@@ -269,6 +293,25 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
         if progress:
             progress(done, total, ip, phase, wait)
 
+    def needs_lookup(ip):
+        return is_valid_ip(ip) and not (ip in cache and _cache_usable(cache[ip], services))
+
+    def prefetch_abuse(ip):
+        if cancel is not None and cancel.is_set():
+            return None
+        report(0, ip, "query")
+        try:
+            return _query_service(ABUSEIPDB, ip, abuse_key, quota, exhausted, cancel)
+        except TriageCancelled:
+            return None
+
+    # Yavaş olan VT'dir (dakika sınırı); AbuseIPDB sonuçları en baştan paralel çekilir
+    prefetched = {}
+    if ABUSEIPDB in services:
+        todo = [ip for ip in unique_ips if needs_lookup(ip)]
+        with ThreadPoolExecutor(max_workers=ABUSE_WORKERS) as pool:
+            prefetched = dict(zip(todo, pool.map(prefetch_abuse, todo)))
+
     for idx, ip in enumerate(unique_ips, 1):
         if cancel is not None and cancel.is_set():
             cancelled = True
@@ -282,7 +325,7 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
             print(f"[{idx}/{len(unique_ips)}] {ip} -> Geçersiz veya Özel IP (Private/RFC1918). Atlanıyor.")
             continue
 
-        if ip in cache and _cache_covers(cache[ip], services):
+        if not needs_lookup(ip):
             print(f"[{idx}/{len(unique_ips)}] {ip} -> [CACHE HIT] Diskten okundu, kota harcanmadı.")
             data = dict(cache[ip])
             data["source"] = "CACHE"
@@ -296,7 +339,8 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
                 exhausted[s] = "günlük kota doldu"
                 print(f" [!] {SERVICE_LABELS[s]} günlük kotası doldu, bu servis atlanıyor.")
 
-        active = [s for s in services if s not in exhausted]
+        answers = {ABUSEIPDB: prefetched.get(ip)} if ip in prefetched else {}
+        active = [s for s in services if s not in exhausted and s != ABUSEIPDB]
         if active:
             # Dakika sınırı yalnızca VirusTotal'da var (ücretsiz: 4/dk); AbuseIPDB beklemez.
             # Aralık, önceki VT sorgusunun başlangıcından ölçülür.
@@ -309,15 +353,15 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
                     last_vt_call = time.monotonic()
                 print(f"[{idx}/{len(unique_ips)}] {ip} -> [API SORGUSU] Canlı veri çekiliyor...")
                 report(idx - 1, ip, "query")
-                answers = {s: _query_service(s, ip, keys[s], quota, exhausted, cancel, on_wait)
-                           for s in active}
+                answers.update({s: _query_service(s, ip, keys[s], quota, exhausted, cancel, on_wait)
+                                for s in active})
             except TriageCancelled:
                 cancelled = True
                 break
+        if answers:
             api_queries += 1
         else:
             print(f"[{idx}/{len(unique_ips)}] {ip} -> Kullanılabilir servis yok (kota/anahtar), sorgulanmadı.")
-            answers = {}
 
         abuse_data = answers.get(ABUSEIPDB)
         vt_stats = answers.get(VIRUSTOTAL)
@@ -329,6 +373,9 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
         vt_malicious = vt_stats.get("malicious", 0) if vt_stats else 0
         vt_suspicious = vt_stats.get("suspicious", 0) if vt_stats else 0
 
+        answered = [s for s, v in answers.items() if v is not None]
+        complete = bool(services) and set(answered) == set(services)
+
         if abuse_data is None and vt_stats is None:
             # Hiçbir kaynaktan veri alınamadı: "temiz" demek yanlış olur
             decision = "ERROR"
@@ -336,10 +383,11 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
             decision = "CRITICAL"
         elif abuse_score > 0 or vt_malicious > 0 or vt_suspicious > 0:
             decision = "SUSPICIOUS"
+        elif not complete:
+            # Bir servis cevap vermedi: doğrulanmamış IP'ye "temiz" denmez
+            decision = "ERROR"
         else:
             decision = "CLEAN"
-
-        answered = [s for s, v in answers.items() if v is not None]
         ip_record = {
             "ip": ip,
             "country": country,
@@ -352,7 +400,6 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
             "sources": answered,
         }
 
-        complete = bool(services) and set(answered) == set(services)
         if complete:
             # Yalnızca anahtarı girilmiş tüm servisler yanıt verdiyse cache'le;
             # aksi halde eksik/hatalı sonuç kalıcı hale gelir.
@@ -373,7 +420,7 @@ def triage_ips(ips, abuse_key=None, vt_key=None, output_csv=REPORT_FILE,
     with open(output_csv, mode="w", newline="", encoding="utf-8") as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=FIELDNAMES, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(results)
+        writer.writerows({k: csv_safe(v) for k, v in r.items()} for r in results)
 
     if summary is not None:
         summary.update({"exhausted": dict(exhausted), "api_queries": api_queries,

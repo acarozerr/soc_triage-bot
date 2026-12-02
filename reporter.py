@@ -3,9 +3,11 @@ import pandas as pd
 from datetime import datetime
 from pathlib import Path
 
+from main import csv_safe
+
 def export_as_csv(df: pd.DataFrame, target_path: str):
-    """Veriyi doğrudan CSV olarak kaydeder."""
-    df.to_csv(target_path, index=False, encoding="utf-8")
+    """Veriyi CSV olarak kaydeder; formül gibi başlayan hücreler etkisizleştirilir."""
+    df.map(csv_safe).to_csv(target_path, index=False, encoding="utf-8")
     return True
 
 def export_as_ioc_json(df: pd.DataFrame, target_path: str):

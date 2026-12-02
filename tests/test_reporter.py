@@ -20,6 +20,12 @@ def test_csv_round_trip(df, tmp_path):
     pd.testing.assert_frame_equal(pd.read_csv(tmp_path / "o.csv"), df)
 
 
+def test_csv_neutralizes_formula_cells(df, tmp_path):
+    df.loc[0, "isp"] = "=HYPERLINK(\"x\")"
+    reporter.export_as_csv(df, str(tmp_path / "o.csv"))
+    assert pd.read_csv(tmp_path / "o.csv").loc[0, "isp"] == "'=HYPERLINK(\"x\")"
+
+
 def test_ioc_json_lists_only_threats(df, tmp_path):
     assert reporter.export_as_ioc_json(df, str(tmp_path / "o.json")) is True
     data = json.loads((tmp_path / "o.json").read_text(encoding="utf-8"))

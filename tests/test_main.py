@@ -115,6 +115,33 @@ def test_both_apis_failing_is_error_not_clean(api, run):
     assert not main.CACHE_FILE.exists()
 
 
+def test_clean_with_a_failed_service_is_error(api, run):
+    api(abuse=abuse_ok(0), vt=Resp(500))
+    (rec,) = run(["8.8.8.8"]).results
+    assert rec["decision"] == "ERROR" and rec["source"] == "API (EKSİK)"
+
+
+def test_expired_cache_entry_is_requeried(api, run):
+    fake = api(abuse=abuse_ok(), vt=vt_ok())
+    run(["8.8.8.8"])
+    cache = json.loads(main.CACHE_FILE.read_text(encoding="utf-8"))
+    cache["8.8.8.8"]["timestamp"] = "2000-01-01 00:00:00"
+    main.CACHE_FILE.write_text(json.dumps(cache), encoding="utf-8")
+    assert run(["8.8.8.8"]).results[0]["source"] == "API" and len(fake.calls) == 4
+
+
+def test_abuseipdb_is_prefetched_before_vt_lookups(api, run):
+    fake = api(abuse=abuse_ok(), vt=vt_ok())
+    run(IPS)
+    assert fake.calls[:4] == [ABUSEIPDB] * 4 and fake.count(VIRUSTOTAL) == 4
+
+
+def test_csv_report_neutralizes_formula_cells(api, run):
+    api(abuse=Resp(200, {"data": {"abuseConfidenceScore": 0, "isp": "=1+1"}}), vt=vt_ok())
+    with open(run(["8.8.8.8"]).csv, encoding="utf-8", newline="") as f:
+        assert next(csv.DictReader(f))["isp"] == "'=1+1"
+
+
 def test_private_and_invalid_ips_skip_lookups(api, run):
     fake = api(abuse=abuse_ok(), vt=vt_ok())
     out = run(["10.0.0.1", "192.168.0.5", "127.0.0.1", "not-an-ip", ""])
